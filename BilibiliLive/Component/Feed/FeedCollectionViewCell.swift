@@ -145,8 +145,8 @@ class FeedCollectionViewCell: BLMotionCollectionViewCell {
     }
 
     private func startScroll() {
-        titleLabel.restartLabel()
         titleLabel.holdScrolling = false
+        titleLabel.restartLabel()
     }
 
     private func stopScroll() {
