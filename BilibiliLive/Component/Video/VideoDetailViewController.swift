@@ -55,6 +55,7 @@ class VideoDetailViewController: UIViewController {
     @IBOutlet var ugcLabel: UILabel!
     @IBOutlet var ugcView: UIView!
 
+    private let toViewButton = BLCustomButton()
     private var loadingView = UIActivityIndicatorView()
 
     private var pageCollectionViewTopToTitleConstraint: Constraint?
@@ -124,6 +125,7 @@ class VideoDetailViewController: UIViewController {
         super.viewDidLoad()
         applyModernBackgroundIfNeeded()
         styleViewHierarchy()
+        setupToViewButton()
 
         pageCollectionView.register(BLTextOnlyCollectionViewCell.self, forCellWithReuseIdentifier: String(describing: BLTextOnlyCollectionViewCell.self))
         pageCollectionView.collectionViewLayout = makePageCollectionViewLayout()
@@ -169,8 +171,75 @@ class VideoDetailViewController: UIViewController {
         Task { await fetchData() }
     }
 
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        updateToViewButton()
+    }
+
     override var preferredFocusedView: UIView? {
         return playButton
+    }
+
+    private func setupToViewButton() {
+        guard let stack = favButton.superview as? UIStackView,
+              let favIndex = stack.arrangedSubviews.firstIndex(of: favButton)
+        else { return }
+        toViewButton.image = UIImage(systemName: "clock")
+        toViewButton.onImage = UIImage(systemName: "clock.fill")
+        toViewButton.titleColor = UIColor(named: "titleColor") ?? BLVisualTheme.textPrimary
+        toViewButton.onPrimaryAction = { [weak self] _ in
+            self?.toggleWatchLater()
+        }
+        stack.insertArrangedSubview(toViewButton, at: favIndex + 1)
+        toViewButton.snp.makeConstraints { make in
+            // A hidden arranged subview needs to collapse to zero width.
+            make.width.equalTo(playButton.snp.width).priority(999)
+        }
+        updateToViewButton()
+    }
+
+    private func updateToViewButton() {
+        let isInWatchLater = WatchLaterState.shared.displayedMembership(aid: aid)
+        toViewButton.isOn = isInWatchLater
+        toViewButton.title = WatchLaterState.buttonTitle(isInWatchLater: isInWatchLater)
+    }
+
+    private func updateVideoActionVisibility() {
+        favButton.isHidden = isBangumi
+        toViewButton.isHidden = isBangumi
+    }
+
+    private func refreshWatchLaterStatus(for targetAid: Int) {
+        guard targetAid > 0, aid == targetAid, !isBangumi else { return }
+        Task { [weak self] in
+            guard (try? await WebRequest.requestToView()) != nil,
+                  let self, self.aid == targetAid, !self.isBangumi
+            else { return }
+            self.updateToViewButton()
+        }
+    }
+
+    private func toggleWatchLater() {
+        let targetAid = aid
+        guard targetAid > 0, !isBangumi else { return }
+        let state = WatchLaterState.shared
+        guard let target = state.beginMutation(aid: targetAid) else { return }
+        updateToViewButton()
+        Task { [weak self] in
+            let failure: Error?
+            do {
+                try await state.submitMutation(aid: targetAid, isInWatchLater: target)
+                failure = nil
+            } catch {
+                failure = error
+            }
+            guard let self, self.aid == targetAid, !self.isBangumi else { return }
+            self.updateToViewButton()
+            if let failure {
+                let title = target ? "加入稍后再看失败" : "移出稍后再看失败"
+                self.presentActionError(title: title, error: failure)
+            }
+        }
     }
 
     private func updatePlayProgressIfNeeded(progress: BangumiInfo.UserStatus.Progress?, episode: BangumiInfo.Episode) {
@@ -299,6 +368,9 @@ class VideoDetailViewController: UIViewController {
     }
 
     private func fetchData() async {
+        isBangumi = seasonId > 0 || epid > 0
+        updateVideoActionVisibility()
+        updateToViewButton()
         scrollView.setContentOffset(.zero, animated: false)
         setNeedsFocusUpdate()
         updateFocusIfNeeded()
@@ -309,7 +381,6 @@ class VideoDetailViewController: UIViewController {
         ugcView.isHidden = true
         do {
             if seasonId > 0 {
-                isBangumi = true
                 let info = try await WebRequest.requestBangumiInfo(seasonID: seasonId)
                 subType = info.type
                 if let epi = info.episodes.first(where: { $0.id == info.user_status?.progress?.last_ep_id }) ?? info.episodes.first ?? info.section?.first?.episodes.first {
@@ -320,7 +391,6 @@ class VideoDetailViewController: UIViewController {
                 }
                 pages = info.episodes.map({ VideoPage(cid: $0.cid, page: $0.aid, epid: $0.id, from: "", part: $0.title + " " + $0.long_title) })
             } else if epid > 0 {
-                isBangumi = true
                 let info = try await WebRequest.requestBangumiInfo(epid: epid)
                 seasonId = info.season_id
                 subType = info.type
@@ -359,6 +429,7 @@ class VideoDetailViewController: UIViewController {
                 }
             }
             update(with: data)
+            refreshWatchLaterStatus(for: data.View.aid)
         } catch let err {
             if case let .statusFail(code, _) = err as? RequestError, code == -404 {
                 // 解锁港澳台番剧处理
@@ -384,7 +455,6 @@ class VideoDetailViewController: UIViewController {
         }
 
         if isBangumi {
-            favButton.isHidden = true
             recommandCollectionView.superview?.isHidden = true
             return
         }
@@ -431,6 +501,7 @@ class VideoDetailViewController: UIViewController {
     }
 
     private func update(with data: VideoDetail) {
+        updateVideoActionVisibility()
         playCountLabel.text = data.View.stat.view.numberString()
         danmakuLabel.text = data.View.stat.danmaku.numberString()
         followersLabel.text = (data.Card.follower ?? 0).numberString() + "粉丝"
@@ -620,6 +691,16 @@ class VideoDetailViewController: UIViewController {
         dislikeButton.isOn.toggle()
         ApiRequest.requestDislike(aid: aid, dislike: dislikeButton.isOn)
     }
+
+    private func loadVideoInPlace(aid: Int, cid: Int) {
+        Task {
+            self.aid = aid
+            self.cid = cid
+            epid = 0
+            seasonId = 0
+            await fetchData()
+        }
+    }
 }
 
 extension VideoDetailViewController: UICollectionViewDelegate {
@@ -645,9 +726,7 @@ extension VideoDetailViewController: UICollectionViewDelegate {
         case ugcCollectionView:
             let video = allUgcEpisodes[indexPath.item]
             if Settings.showRelatedVideoInCurrentVC {
-                aid = video.aid
-                cid = video.cid
-                Task { await fetchData() }
+                loadVideoInPlace(aid: video.aid, cid: video.cid)
             } else {
                 let detailVC = VideoDetailViewController.create(aid: video.aid, cid: video.cid)
                 detailVC.present(from: self)
@@ -655,9 +734,7 @@ extension VideoDetailViewController: UICollectionViewDelegate {
         case recommandCollectionView:
             if let video = data?.Related[indexPath.item] {
                 if Settings.showRelatedVideoInCurrentVC {
-                    aid = video.aid
-                    cid = video.cid
-                    Task { await fetchData() }
+                    loadVideoInPlace(aid: video.aid, cid: video.cid)
                 } else {
                     let detailVC = VideoDetailViewController.create(aid: video.aid, cid: video.cid)
                     detailVC.present(from: self)

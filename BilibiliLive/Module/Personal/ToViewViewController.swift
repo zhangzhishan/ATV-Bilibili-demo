@@ -5,9 +5,7 @@
 //  Created by Etan Chen on 2021/4/5.
 //
 
-import Alamofire
 import SnapKit
-import SwiftyJSON
 import UIKit
 
 class ToViewViewController: StandardVideoCollectionViewController<ToViewData> {
@@ -15,6 +13,7 @@ class ToViewViewController: StandardVideoCollectionViewController<ToViewData> {
 
     override func setupCollectionView() {
         super.setupCollectionView()
+        NotificationCenter.default.addObserver(self, selector: #selector(reloadIfMembershipChanged), name: WatchLaterState.didSubmitMutation, object: nil)
         collectionVC.showHeader = true
         collectionVC.customHeaderConfig = FeedHeaderConfig(
             viewType: ToViewHeaderSupplementaryView.self,
@@ -56,9 +55,22 @@ class ToViewViewController: StandardVideoCollectionViewController<ToViewData> {
         return false
     }
 
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        reloadIfMembershipChanged()
+    }
+
     override func goDetail(with feed: ToViewData) {
         let vc = VideoDetailViewController.create(aid: feed.aid, cid: feed.cid)
         vc.present(from: self)
+    }
+
+    @objc private func reloadIfMembershipChanged() {
+        guard viewIfLoaded?.window != nil, !isClearingWatched, !reloading else { return }
+        let displayedAids = Set(collectionVC.displayDatas.compactMap { ($0 as? ToViewData)?.aid })
+        if displayedAids != WatchLaterState.shared.knownAids {
+            reloadData()
+        }
     }
 
     private func confirmClearWatched() {
@@ -81,37 +93,41 @@ class ToViewViewController: StandardVideoCollectionViewController<ToViewData> {
     private func clearWatched() {
         guard !isClearingWatched else { return }
         isClearingWatched = true
+        let state = WatchLaterState.shared
         Task { [weak self] in
+            defer { self?.isClearingWatched = false }
             do {
+                guard state === WatchLaterState.shared else { return }
                 try await WebRequest.requestClearViewedToView()
-                guard let self else { return }
-                self.isClearingWatched = false
-                // 仅在服务器确认成功后刷新列表
-                await self.reallyReloadData()
-            } catch let err {
-                guard let self else { return }
-                self.isClearingWatched = false
-                var message = "\(err)"
-                if let requestError = err as? RequestError,
-                   case let .statusFail(code, msg) = requestError
-                {
-                    message = "\(msg) (\(code))"
-                }
-                let alert = UIAlertController(title: "清除失败", message: message, preferredStyle: .alert)
-                alert.addAction(UIAlertAction(title: "Ok", style: .cancel))
-                alert.applyBLTheme()
-                self.present(alert, animated: true)
+            } catch {
+                self?.presentActionError(title: "清除失败", error: error)
+                return
+            }
+
+            state.invalidateSnapshots()
+            guard state === WatchLaterState.shared else { return }
+            do {
+                let items = try await WebRequest.requestToView()
+                self?.collectionVC.displayDatas = items
+                self?.lastReloadDate = Date()
+            } catch {
+                self?.presentActionError(title: "刷新稍后再看失败", error: error)
             }
         }
     }
 
     func del(with toViewItem: ToViewData) {
         let aid = toViewItem.aid
-        guard let csrf = CookieHandler.shared.csrf() else { return }
-        AF.request("https://api.bilibili.com/x/v2/history/toview/del", method: .post, parameters: ["aid": aid, "csrf": csrf]).responseData {
-            [weak self] resp in
-            print(resp.result)
-            self?.reloadData()
+        let state = WatchLaterState.shared
+        guard let target = state.beginMutation(aid: aid, isInWatchLater: false) else { return }
+        Task { [weak self] in
+            do {
+                try await state.submitMutation(aid: aid, isInWatchLater: target)
+                self?.collectionVC.displayDatas.removeAll { ($0 as? ToViewData)?.aid == aid }
+                self?.reloadData()
+            } catch {
+                self?.presentActionError(title: "移出稍后再看失败", error: error)
+            }
         }
     }
 
@@ -174,13 +190,57 @@ struct ToViewData: PlayableData, Codable {
     }
 }
 
+extension WatchLaterState {
+    static let didSubmitMutation = Notification.Name("WatchLaterDidSubmitMutation")
+    private static var accountID: Int?
+    private static var accountState = WatchLaterState()
+
+    static var shared: WatchLaterState {
+        let accountID = AccountManager.shared.activeAccount?.profile.mid
+        if accountID != self.accountID {
+            self.accountID = accountID
+            accountState = WatchLaterState()
+        }
+        return accountState
+    }
+
+    func submitMutation(aid: Int, isInWatchLater: Bool) async throws {
+        do {
+            guard self === Self.shared else { throw CancellationError() }
+            if isInWatchLater {
+                try await WebRequest.requestAddToView(aid: aid)
+            } else {
+                try await WebRequest.requestRemoveToView(aid: aid)
+            }
+            guard self === Self.shared else { throw CancellationError() }
+            completeMutation(aid: aid, isInWatchLater: isInWatchLater)
+            NotificationCenter.default.post(name: Self.didSubmitMutation, object: self)
+        } catch {
+            failMutation(aid: aid)
+            throw error
+        }
+    }
+}
+
 extension WebRequest {
+    @MainActor
     static func requestToView() async throws -> [ToViewData] {
         struct Resp: Codable {
             var list: [ToViewData]?
         }
-        let res: Resp = try await request(url: "https://api.bilibili.com/x/v2/history/toview")
-        return res.list ?? []
+        let state = WatchLaterState.shared
+        while state === WatchLaterState.shared {
+            let revision = state.snapshotRevision
+            let res: Resp = try await request(url: "https://api.bilibili.com/x/v2/history/toview")
+            try Task.checkCancellation()
+            guard state === WatchLaterState.shared else { break }
+            let items = res.list ?? []
+            // Read again if another refresh or a confirmed write overtook this request.
+            if state.replaceAll(aids: items.map(\.aid), ifCurrent: revision) {
+                return items
+            }
+        }
+        throw CancellationError()
     }
 
     /// 清除稍后再看中所有已看完的视频，code != 0 时抛出 RequestError.statusFail
