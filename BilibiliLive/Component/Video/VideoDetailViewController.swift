@@ -77,6 +77,8 @@ class VideoDetailViewController: UIViewController {
     private var seasonId = 0
     private var aid = 0
     private var cid = 0
+    private var startsPlaybackImmediately = false
+    private var initialPlayerInfo: InitialPlayerInfo?
     private var lastPlayCid: Int?
     private var lastPlayTitle: String?
     private var playTimeInSecond: Int?
@@ -168,7 +170,7 @@ class VideoDetailViewController: UIViewController {
             self?.view.setNeedsLayout()
         }.store(in: &subscriptions)
 
-        Task { await fetchData() }
+        Task { await fetchData(loadPlayerInfo: !startsPlaybackImmediately) }
     }
 
     override func viewWillAppear(_ animated: Bool) {
@@ -346,6 +348,7 @@ class VideoDetailViewController: UIViewController {
     }
 
     func present(from vc: UIViewController, direatlyEnterVideo: Bool = Settings.direatlyEnterVideo) {
+        startsPlaybackImmediately = direatlyEnterVideo
         if !direatlyEnterVideo {
             vc.present(self, animated: true)
         } else {
@@ -367,7 +370,8 @@ class VideoDetailViewController: UIViewController {
         present(alertVC, animated: true, completion: nil)
     }
 
-    private func fetchData() async {
+    private func fetchData(loadPlayerInfo: Bool = true) async {
+        initialPlayerInfo = nil
         isBangumi = seasonId > 0 || epid > 0
         updateVideoActionVisibility()
         updateToViewButton()
@@ -417,8 +421,11 @@ class VideoDetailViewController: UIViewController {
                     updatePlayProgressIfNeeded(progress: info.user_status?.progress, episode: epi)
                 }
             }
-            if !isBangumi {
-                let playInfo = try await WebRequest.requestPlayerInfo(aid: aid, cid: cid == 0 ? data.View.cid : cid)
+            if !isBangumi, loadPlayerInfo {
+                let requestedAid = aid
+                let requestedCid = cid == 0 ? data.View.cid : cid
+                let playInfo = try await WebRequest.requestPlayerInfo(aid: requestedAid, cid: requestedCid)
+                initialPlayerInfo = InitialPlayerInfo(aid: requestedAid, cid: requestedCid, info: playInfo)
                 if cid == 0 {
                     cid = playInfo.last_play_cid > 0 ? playInfo.last_play_cid : data.View.cid
                 }
@@ -427,6 +434,8 @@ class VideoDetailViewController: UIViewController {
                     lastPlayCid = playInfo.last_play_cid
                     lastPlayTitle = page.part
                 }
+            } else if !isBangumi, cid == 0 {
+                cid = data.View.cid
             }
             update(with: data)
             refreshWatchLaterStatus(for: data.View.aid)
@@ -594,7 +603,9 @@ class VideoDetailViewController: UIViewController {
     }
 
     @IBAction func actionPlay(_ sender: Any) {
-        let player = VideoPlayerViewController(playInfo: PlayInfo(aid: aid, cid: cid, epid: epid, seasonId: seasonId, subType: subType, lastPlayCid: lastPlayCid, playTimeInSecond: playTimeInSecond, title: data?.title))
+        let playInfo = PlayInfo(aid: aid, cid: cid, epid: epid, seasonId: seasonId, subType: subType,
+                                lastPlayCid: lastPlayCid, playTimeInSecond: playTimeInSecond, title: data?.title)
+        let player = VideoPlayerViewController(playInfo: playInfo, initialPlayerInfo: initialPlayerInfo.take())
         player.data = data
         if pages.count > 0, let index = pages.firstIndex(where: { $0.cid == cid }) {
             let seq = pages.map({ PlayInfo(aid: aid, cid: $0.cid, epid: $0.epid, seasonId: seasonId, subType: subType, title: $0.part) })
@@ -711,7 +722,10 @@ extension VideoDetailViewController: UICollectionViewDelegate {
             pageCollectionView.scrollToItem(at: IndexPath(item: range.startIndex, section: 0), at: .left, animated: true)
         case pageCollectionView:
             let page = pages[indexPath.item]
-            let player = VideoPlayerViewController(playInfo: PlayInfo(aid: isBangumi ? page.page : aid, cid: page.cid, epid: page.epid, seasonId: seasonId, subType: subType, lastPlayCid: lastPlayCid, playTimeInSecond: playTimeInSecond, title: page.part))
+            let playInfo = PlayInfo(aid: isBangumi ? page.page : aid, cid: page.cid, epid: page.epid,
+                                    seasonId: seasonId, subType: subType, lastPlayCid: lastPlayCid,
+                                    playTimeInSecond: playTimeInSecond, title: page.part)
+            let player = VideoPlayerViewController(playInfo: playInfo, initialPlayerInfo: initialPlayerInfo.take())
             player.data = isBangumi ? nil : data
 
             let seq = pages.map({ PlayInfo(aid: isBangumi ? $0.page : aid, cid: $0.cid, epid: $0.epid, seasonId: seasonId, subType: subType, title: $0.part) })
